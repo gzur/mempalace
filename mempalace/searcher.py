@@ -124,8 +124,23 @@ def _hybrid_rank(
     vector_weight: float = 0.6,
     bm25_weight: float = 0.4,
     distance_key: str = "distance",
+    recency_weight: float = 0.0,
+    key_term_weight: float = None,
 ) -> list:
     """Re-rank ``results`` by a convex combination of vector similarity and BM25.
+
+    With ``recency_weight > 0`` a date preference is added: each result
+    with a ``source_date`` gets ``recency_weight * r``, where ``r`` is its
+    date rank inside the candidate set (newest 1.0, oldest 0.0). Results
+    without a date get 0. The default 0.0 keeps the historical ranking.
+
+    ``key_term_weight`` (default: env ``MEMPALACE_KEY_TERM_WEIGHT``, else
+    0.3) adds ``key_term_weight * f`` where ``f`` is the share of the
+    query's literal key terms (ticket keys, SHAs, file names; see
+    :func:`query_sanitizer.extract_key_terms`) that appear verbatim in the
+    result. BM25 splits ``VICE-1624`` into ``vice`` and ``1624``, so
+    without it every ticket that shares the project prefix scores alike.
+    A query without key terms is unaffected.
 
     * Vector similarity uses absolute cosine sim ``max(0, 1 - distance)`` —
       ChromaDB's hnsw cosine distance lives in ``[0, 2]`` (0 = identical).
@@ -169,9 +184,60 @@ def _hybrid_rank(
         r["bm25_score"] = round(raw, 3)
         scored.append((vector_weight * vec_sim + bm25_weight * norm, r))
 
+    if key_term_weight is None:
+        key_term_weight = _default_key_term_weight()
+    if key_term_weight > 0:
+        from .query_sanitizer import extract_key_terms
+
+        keys = [k.lower() for k in extract_key_terms(query)]
+        if keys:
+            scored = [
+                (
+                    score
+                    + key_term_weight
+                    * sum(k in (r.get("text") or "").lower() for k in keys)
+                    / len(keys),
+                    r,
+                )
+                for score, r in scored
+            ]
+
+    if recency_weight > 0:
+        rec = _recency_scores([r for _, r in scored])
+        scored = [(score + recency_weight * rec[i], r) for i, (score, r) in enumerate(scored)]
+
     scored.sort(key=lambda pair: pair[0], reverse=True)
     results[:] = [r for _, r in scored]
     return results
+
+
+def _recency_scores(results: list) -> list:
+    """Date rank of each result in ``[0, 1]`` (newest 1.0); 0.0 without a date."""
+    dates = sorted({r.get("source_date") for r in results if r.get("source_date")})
+    if not dates:
+        return [0.0] * len(results)
+    if len(dates) == 1:
+        return [1.0 if r.get("source_date") else 0.0 for r in results]
+    pos = {d: i / (len(dates) - 1) for i, d in enumerate(dates)}
+    return [pos.get(r.get("source_date"), 0.0) for r in results]
+
+
+def _default_recency_weight() -> float:
+    """``MEMPALACE_RECENCY_WEIGHT`` as a float, else 0.0 (no date preference)."""
+    raw = os.environ.get("MEMPALACE_RECENCY_WEIGHT", "")
+    try:
+        return max(0.0, float(raw)) if raw.strip() else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _default_key_term_weight() -> float:
+    """``MEMPALACE_KEY_TERM_WEIGHT`` as a float, else 0.3."""
+    raw = os.environ.get("MEMPALACE_KEY_TERM_WEIGHT", "")
+    try:
+        return max(0.0, float(raw)) if raw.strip() else 0.3
+    except ValueError:
+        return 0.3
 
 
 def build_where_filter(wing: str = None, room: str = None) -> dict:
@@ -457,7 +523,17 @@ def _bm25_only_via_sqlite(
         candidate_ids: list[int] = []
         use_recency_fallback = not tokens
         if tokens:
-            fts_query = " OR ".join(tokens)
+            # Literal key terms (ticket keys, SHAs, file and function names)
+            # are rare in the corpus; OR-ing them with common words lets the
+            # common words fill the candidate LIMIT first. Match on the
+            # quoted key terms alone when the query has any.
+            from .query_sanitizer import extract_key_terms
+
+            keys = [k for k in extract_key_terms(query) if len(k) >= 3]
+            if keys:
+                fts_query = " OR ".join('"' + k.replace('"', "") + '"' for k in keys)
+            else:
+                fts_query = " OR ".join(tokens)
             filter_sql, filter_params = _metadata_filter_sql("embedding_fulltext_search.rowid")
             try:
                 rows = conn.execute(
@@ -589,6 +665,7 @@ def _bm25_only_via_sqlite(
                 "room": meta.get("room", "unknown"),
                 "source_file": Path(full_source).name if full_source else "?",
                 "created_at": meta.get("filed_at", "unknown"),
+                "source_date": meta.get("source_date"),
                 # No vector distance available in BM25-only mode.
                 "similarity": None,
                 "distance": None,
@@ -689,6 +766,7 @@ def _merge_bm25_union_candidates(
         return entry.get("source_file")
 
     seen = {_dedup_key(h) for h in hits}
+    added = []
     for bh in bm25_extra:
         key = _dedup_key(bh)
         if not key or key == "?" or key in seen:
@@ -697,7 +775,44 @@ def _merge_bm25_union_candidates(
         bh["effective_distance"] = None
         bh["closet_boost"] = 0.0
         hits.append(bh)
+        added.append(bh)
         seen.add(key)
+    _score_union_vectors(added, query, palace_path)
+
+
+def _score_union_vectors(added: list, query: str, palace_path: str) -> None:
+    """Give BM25-only union candidates a real vector distance.
+
+    Their stored embeddings are read back and compared with the query
+    embedding, so the hybrid rank weighs them like vector hits instead of
+    on BM25 alone. Fails soft: a candidate without an embedding keeps
+    ``distance=None``.
+    """
+    ids = [h.get("drawer_id") for h in added if h.get("drawer_id")]
+    if not ids:
+        return
+    try:
+        from .embedding import get_embedding_function
+
+        ef = get_embedding_function()
+        embed = getattr(ef, "embed_query", None) or ef
+        qv = [float(x) for x in embed([query])[0]]
+        got = get_collection(palace_path, create=False).get(ids=ids, include=["embeddings"])
+    except Exception:
+        logger.debug("union vector scoring failed", exc_info=True)
+        return
+    qn = math.sqrt(sum(x * x for x in qv)) or 1.0
+    vec_by_id = dict(zip(got.ids, got.embeddings or []))
+    for h in added:
+        v = vec_by_id.get(h.get("drawer_id"))
+        if v is None or len(v) != len(qv):
+            continue
+        v = [float(x) for x in v]
+        vn = math.sqrt(sum(x * x for x in v)) or 1.0
+        dist = 1.0 - sum(a * b for a, b in zip(qv, v)) / (qn * vn)
+        h["distance"] = round(dist, 4)
+        h["effective_distance"] = round(dist, 4)
+        h["similarity"] = round(max(0.0, 1.0 - dist), 3)
 
 
 # Strategy dispatch — keeps search_memories' branch count under the
@@ -709,7 +824,9 @@ _CANDIDATE_MERGERS = {
 }
 
 
-def _rank_pool_and_truncate(scored: list, query: str, n_results: int) -> list:
+def _rank_pool_and_truncate(
+    scored: list, query: str, n_results: int, recency_weight: float = 0.0
+) -> list:
     """Hybrid-rank the FULL over-fetched pool then truncate to ``n_results``.
 
     Previously the pool was vector-sorted and cut to ``n_results`` here, so
@@ -725,7 +842,7 @@ def _rank_pool_and_truncate(scored: list, query: str, n_results: int) -> list:
     complexity ceiling.
     """
     scored.sort(key=lambda h: h["_sort_key"])
-    _hybrid_rank(scored, query, distance_key="effective_distance")
+    _hybrid_rank(scored, query, distance_key="effective_distance", recency_weight=recency_weight)
     return scored[:n_results]
 
 
@@ -837,8 +954,12 @@ def search_memories(
     vector_disabled: bool = False,
     candidate_strategy: str = "vector",
     collection_name: str = None,
+    recency_weight: float = None,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
+
+    ``recency_weight`` (default: env ``MEMPALACE_RECENCY_WEIGHT``, else 0)
+    adds a date preference to the hybrid rank; see :func:`_hybrid_rank`.
 
     Used by the MCP server and other callers that need data.
 
@@ -1035,6 +1156,7 @@ def search_memories(
             "room": meta.get("room", "unknown"),
             "source_file": Path(source).name if source else "?",
             "created_at": meta.get("filed_at", "unknown"),
+            "source_date": meta.get("source_date"),
             "similarity": round(max(0.0, 1 - effective_dist), 3),
             "distance": round(dist, 4),
             "effective_distance": round(effective_dist, 4),
@@ -1052,7 +1174,9 @@ def search_memories(
             entry["closet_preview"] = closet_preview
         scored.append(entry)
 
-    hits = _rank_pool_and_truncate(scored, query, n_results)
+    if recency_weight is None:
+        recency_weight = _default_recency_weight()
+    hits = _rank_pool_and_truncate(scored, query, n_results, recency_weight=recency_weight)
 
     # Drawer-grep enrichment: for closet-boosted hits whose source has
     # multiple drawers, swap in the keyword-best chunk + its immediate
@@ -1083,7 +1207,9 @@ def search_memories(
     # ``limit`` parameter is built on. Uses the same closet-aware distance
     # as the pre-truncation rank above; union BM25-only candidates lack
     # ``effective_distance`` and fall back to raw distance (None → BM25-only).
-    hits = _hybrid_rank(hits, query, distance_key="effective_distance")[:n_results]
+    hits = _hybrid_rank(
+        hits, query, distance_key="effective_distance", recency_weight=recency_weight
+    )[:n_results]
     for h in hits:
         h.pop("_sort_key", None)
         h.pop("_source_file_full", None)
